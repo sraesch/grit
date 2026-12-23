@@ -1,5 +1,5 @@
 import { KeyboardEvent, useEffect, useRef, useState } from "react";
-import { api, ConflictSide, errorMessage, FileChange, HunkSelection, PatchAction, Status } from "../api";
+import { api, ConflictSide, errorMessage, FileChange, HunkSelection, LfsLock, PatchAction, Status } from "../api";
 import {
   ConflictAction,
   conflictKindLabel,
@@ -13,6 +13,7 @@ import {
 } from "../conflict";
 import { DiffHunk } from "../diff";
 import { IgnoreTarget } from "../gitignore";
+import { lockedByOthers, lockTitle } from "../lfs";
 import { plural } from "../remote";
 import { ResolveSideDialog } from "./ConflictDialogs";
 import { ConflictDraft, ConflictEditor } from "./ConflictEditor";
@@ -21,6 +22,7 @@ import { DiffView, HunkAction, LineAction } from "./DiffView";
 import { DiscardDialog } from "./DiscardDialog";
 import { FileList, RowAction, RowTarget } from "./FileList";
 import { IgnoreDialog } from "./IgnoreDialog";
+import { LockedCommitDialog } from "./LfsDialogs";
 import { CommitMessage } from "./Markdown";
 import { Split } from "./Split";
 
@@ -45,7 +47,22 @@ interface ChangesViewProps {
   toolBusy?: string | null;
   onChanged: () => void;
   onError: (message: string) => void;
+  /** Files locked through Git LFS, by path: marked in the lists, and committing others' asks first. */
+  locks?: ReadonlyMap<string, LfsLock>;
+  /** Git LFS actions in the context menus of files; without them (no Git LFS installed), none are offered. */
+  lfsActions?: LfsActions;
 }
+
+/** What the context menu of a file can do with Git LFS. The owner runs them and reports the outcome. */
+export interface LfsActions {
+  /** Asks which pattern stores the file in Git LFS. */
+  onTrack: (path: string) => void;
+  onLock: (path: string) => void;
+  /** Unlocks the user's own lock, or asks before removing someone else's. */
+  onUnlock: (lock: LfsLock) => void;
+}
+
+const NO_LOCKS: ReadonlyMap<string, LfsLock> = new Map();
 
 export function ChangesView({
   repo,
@@ -55,6 +72,8 @@ export function ChangesView({
   toolBusy = null,
   onChanged,
   onError,
+  locks = NO_LOCKS,
+  lfsActions,
 }: ChangesViewProps) {
   const [selection, setSelection] = useState<Selection | null>(null);
   const [diff, setDiff] = useState<string | null>(null);
@@ -69,6 +88,8 @@ export function ChangesView({
   /** Conflicted files of a folder waiting for the confirmation to take one side. */
   const [resolving, setResolving] = useState<{ files: FileChange[]; side: ConflictSide } | null>(null);
   const [menu, setMenu] = useState<{ target: RowTarget; list: ChangeList; x: number; y: number } | null>(null);
+  /** Staged files someone else locked, waiting for the confirmation to commit them anyway. */
+  const [lockWarning, setLockWarning] = useState<{ file: FileChange; lock: LfsLock }[] | null>(null);
   /** The selected conflict is shown as its raw diff instead of in the conflict editor. */
   const [conflictDiff, setConflictDiff] = useState(false);
   /** Why the conflict editor couldn't show a file when it was asked to, e.g. a binary file. */
@@ -320,7 +341,7 @@ export function ChangesView({
       return items;
     }
     const f = target.file;
-    if (isStaged) return [{ label: "Unstage", onSelect: () => unstageFile(f) }];
+    if (isStaged) return [{ label: "Unstage", onSelect: () => unstageFile(f) }, ...lfsMenuItems(f)];
     const items: MenuEntry[] = [
       { label: "Stage", onSelect: () => stageFile(f) },
       {
@@ -330,7 +351,29 @@ export function ChangesView({
       },
     ];
     if (isUntracked(f)) items.push({ label: "Ignore…", onSelect: () => setIgnoring({ kind: "file", path: f.path }) });
-    return items;
+    return [...items, ...lfsMenuItems(f)];
+  }
+
+  /** Storing a file in Git LFS, and locking or unlocking a file stored there. */
+  function lfsMenuItems(f: FileChange): MenuEntry[] {
+    if (!lfsActions) return [];
+    const items: MenuEntry[] = [];
+    const lock = locks.get(f.path);
+    if (!f.lfs && f.status !== "D") {
+      items.push({ label: "Store in Git LFS…", onSelect: () => lfsActions.onTrack(f.path) });
+    }
+    if (lock?.ours) {
+      items.push({ label: "Unlock", title: lockTitle(lock), onSelect: () => lfsActions.onUnlock(lock) });
+    } else if (lock) {
+      items.push({ label: "Force Unlock…", danger: true, title: lockTitle(lock), onSelect: () => lfsActions.onUnlock(lock) });
+    } else if (f.lfs) {
+      items.push({
+        label: "Lock",
+        title: "Lock the file in Git LFS, so that nobody else pushes changes to it",
+        onSelect: () => lfsActions.onLock(f.path),
+      });
+    }
+    return items.length > 0 ? [SEPARATOR, ...items] : [];
   }
 
   const openMenu = (list: ChangeList) => (target: RowTarget, x: number, y: number) => setMenu({ target, list, x, y });
@@ -373,7 +416,19 @@ export function ChangesView({
     </>
   );
 
+  /** Commits, asking first when someone else locked a staged file. */
   async function doCommit() {
+    if (!message.trim()) return;
+    const locked = lockedByOthers(staged, locks);
+    if (locked.length > 0) {
+      setLockWarning(locked);
+      return;
+    }
+    await commitNow();
+  }
+
+  async function commitNow() {
+    setLockWarning(null);
     if (!message.trim()) return;
     await run(async () => {
       await api.commit(repo, message, amend);
@@ -440,6 +495,7 @@ export function ChangesView({
                     onSelect={(f) => select(f, "conflicted")}
                     actions={[sideAction("ours"), sideAction("theirs"), resolveAction]}
                     onContextMenu={openMenu("conflicted")}
+                    locks={locks}
                     badgeTitle={(f) => `Conflict: ${conflictKindLabel(f.conflict, sides)}`}
                   />
                 </>
@@ -451,6 +507,7 @@ export function ChangesView({
                 onActivate={stageFile}
                 actions={[stageAction, discardAction]}
                 onContextMenu={openMenu("unstaged")}
+                locks={locks}
               />
               {unstaged.length + conflicted.length === 0 && <div className="empty small">Working tree clean</div>}
             </div>
@@ -476,6 +533,7 @@ export function ChangesView({
                 onActivate={unstageFile}
                 actions={[unstageAction]}
                 onContextMenu={openMenu("staged")}
+                locks={locks}
               />
               {staged.length === 0 && <div className="empty small">Nothing staged</div>}
             </div>
@@ -592,6 +650,9 @@ export function ChangesView({
           onResolve={resolveWith}
           onClose={() => setResolving(null)}
         />
+      )}
+      {lockWarning && (
+        <LockedCommitDialog locked={lockWarning} onCommit={commitNow} onClose={() => setLockWarning(null)} />
       )}
       {ignoring && <IgnoreDialog target={ignoring} onIgnore={ignore} onClose={() => setIgnoring(null)} />}
       {discarding && <DiscardDialog files={discarding} onDiscard={discardFiles} onClose={() => setDiscarding(null)} />}

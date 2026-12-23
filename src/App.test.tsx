@@ -8,6 +8,8 @@ import App from "./App";
 import {
   FetchResult,
   GitProgress,
+  LfsInfo,
+  LfsLock,
   MergeToolResult,
   RepoChanged,
   Settings,
@@ -1131,6 +1133,122 @@ describe("App", () => {
       });
       await openInMergeTool();
       expect(await screen.findByRole("alert")).toHaveTextContent("The merge tool kdiff3 is not available as 'kdiff3'");
+    });
+  });
+
+  describe("Git LFS", () => {
+    const lfsInfo = (partial: Partial<LfsInfo> = {}): LfsInfo => ({
+      version: "3.4.0",
+      setUp: true,
+      patterns: [{ pattern: "*.psd", source: ".gitattributes", lockable: true }],
+      ...partial,
+    });
+    const theirLock: LfsLock = { id: "1", path: "b.psd", owner: "Ada", lockedAt: "2024-01-01T00:00:00Z", ours: false };
+    let handlers: Record<string, (args: Record<string, unknown>) => unknown>;
+
+    beforeEach(() => {
+      localStorage.setItem("lastRepo", "/work/demo");
+      handlers = {
+        open_repo: ({ path }) => ({ root: path, gitDir: `${path}/.git`, name: "demo" }),
+        get_status: () => makeStatus({ unstaged: [{ ...file("a.psd"), lfs: true }, { ...file("b.psd"), lfs: true }] }),
+        get_log: () => [],
+        get_branches: () => ({
+          local: [
+            { name: "main", sha: "a", current: true, upstream: null, track: null },
+            { name: "assets", sha: "b", current: false, upstream: null, track: null },
+          ],
+          remote: [],
+          tags: [],
+          remotes: [{ name: "origin", url: "https://example.com/demo.git" }],
+        }),
+        get_lfs_info: () => lfsInfo(),
+        get_lfs_locks: () => [theirLock],
+      };
+      mockBackend(invokeMock, handlers);
+    });
+
+    it("says when Git LFS isn't installed, and loads no locks", async () => {
+      mockBackend(invokeMock, { ...handlers, get_lfs_info: () => lfsInfo({ version: null, setUp: false }) });
+      render(<App />);
+      expect(await screen.findByText("Git LFS isn't installed")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Set Up Git LFS" })).toBeNull();
+      expect(invokeMock).not.toHaveBeenCalledWith("get_lfs_locks", expect.anything());
+      await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+      expect(screen.queryByText("Git LFS isn't installed")).toBeNull();
+    });
+
+    it("sets up Git LFS, showing its progress", async () => {
+      let finish!: () => void;
+      const setUp = vi.fn(() => new Promise<void>((resolve) => (finish = resolve)));
+      mockBackend(invokeMock, { ...handlers, get_lfs_info: () => lfsInfo({ setUp: false }), lfs_set_up: setUp });
+      render(<App />);
+      await userEvent.click(await screen.findByRole("button", { name: "Set Up Git LFS" }));
+      expect(setUp).toHaveBeenCalledWith({ repo: "/work/demo" });
+      expect(await screen.findByText("Setting up Git LFS…")).toBeInTheDocument();
+      act(() => emitProgress({ root: "/work/demo", text: "Downloading a.psd from Git LFS: 50% (1.0 MB of 2.0 MB)" }));
+      expect(screen.getByText(/Downloading a\.psd from Git LFS: 50%/)).toBeInTheDocument();
+      await act(async () => finish());
+      expect(await screen.findByText("Git LFS is set up, and the files stored in it are checked out.")).toBeInTheDocument();
+    });
+
+    it("shows the locks and locks a file from its context menu", async () => {
+      const lockFile = vi.fn(({ path }) => ({ id: "2", path, owner: "me", lockedAt: "2024-01-02T00:00:00Z", ours: true }));
+      mockBackend(invokeMock, { ...handlers, lfs_lock: lockFile });
+      render(<App />);
+      const list = await screen.findByRole("list", { name: "Files locked through Git LFS" });
+      expect(await within(list).findByText("b.psd")).toBeInTheDocument();
+      expect(screen.getAllByRole("img", { name: "Locked by Ada" })).toHaveLength(2);
+
+      await userEvent.pointer({ keys: "[MouseRight]", target: screen.getAllByText("a.psd")[0] });
+      await userEvent.click(screen.getByRole("menuitem", { name: "Lock" }));
+      expect(lockFile).toHaveBeenCalledWith({ repo: "/work/demo", path: "a.psd" });
+      expect(await screen.findByText(/^Locked a\.psd\./)).toBeInTheDocument();
+      expect(screen.getAllByRole("img", { name: "Locked by you" })).toHaveLength(2);
+    });
+
+    it("asks before removing someone else's lock", async () => {
+      const unlock = vi.fn();
+      mockBackend(invokeMock, { ...handlers, lfs_unlock: unlock });
+      render(<App />);
+      const list = await screen.findByRole("list", { name: "Files locked through Git LFS" });
+      await userEvent.pointer({ keys: "[MouseRight]", target: await within(list).findByText("b.psd") });
+      await userEvent.click(screen.getByRole("menuitem", { name: "Force Unlock…" }));
+      await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Force Unlock" }));
+      expect(unlock).toHaveBeenCalledWith({ repo: "/work/demo", path: "b.psd", force: true });
+      expect(await screen.findByText("Removed Ada's lock of b.psd.")).toBeInTheDocument();
+      expect(within(list).queryByText("b.psd")).toBeNull();
+    });
+
+    it("stores a file in Git LFS by its extension", async () => {
+      const track = vi.fn();
+      mockBackend(invokeMock, {
+        ...handlers,
+        get_status: () => makeStatus({ unstaged: [file("art/cover.tga", "?")] }),
+        lfs_track: track,
+      });
+      render(<App />);
+      await userEvent.pointer({ keys: "[MouseRight]", target: await screen.findByText("cover.tga") });
+      await userEvent.click(screen.getByRole("menuitem", { name: "Store in Git LFS…" }));
+      await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Store in Git LFS" }));
+      expect(track).toHaveBeenCalledWith({ repo: "/work/demo", pattern: "*.tga", lockable: false });
+      expect(await screen.findByText(/Files matching \*\.tga are stored in Git LFS/)).toBeInTheDocument();
+    });
+
+    it("shows what Git LFS downloads while switching branches", async () => {
+      let finish!: () => void;
+      mockBackend(invokeMock, {
+        ...handlers,
+        checkout_branch: () => new Promise<void>((resolve) => (finish = resolve)),
+      });
+      render(<App />);
+      await screen.findByRole("button", { name: /^main/ });
+      await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_branches", { repo: "/work/demo" }));
+      await userEvent.keyboard("{Control>}b{/Control}assets{Enter}");
+      expect(await screen.findByText("Switching to assets…")).toBeInTheDocument();
+      act(() => emitProgress({ root: "/work/demo", text: "Downloading big.psd from Git LFS: 10% (1.0 MB of 10.0 MB)" }));
+      expect(screen.getByText(/Downloading big\.psd from Git LFS: 10%/)).toBeInTheDocument();
+      await act(async () => finish());
+      await waitFor(() => expect(screen.queryByText("Switching to assets…")).toBeNull());
     });
   });
 

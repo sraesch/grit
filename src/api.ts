@@ -13,6 +13,40 @@ export interface FileChange {
   status: string;
   /** For a conflicted file, what the two sides did to it. */
   conflict?: ConflictKind | null;
+  /** Stored in Git LFS (its attributes name the `lfs` filter). */
+  lfs?: boolean;
+}
+
+/** A pattern of a `.gitattributes` file whose files are stored in Git LFS. */
+export interface LfsPattern {
+  /** As written in the file, relative to its folder, e.g. "*.psd". */
+  pattern: string;
+  /** The `.gitattributes` file, relative to the repository root, e.g. "assets/.gitattributes". */
+  source: string;
+  /** Files matching it must be locked before they are edited, and are read-only until then. */
+  lockable: boolean;
+}
+
+/** Whether a repository uses Git LFS, and whether Git LFS is ready to handle it. */
+export interface LfsInfo {
+  /** The installed Git LFS version; null when Git LFS isn't installed. */
+  version: string | null;
+  /** `git lfs install` ran; without it, files in Git LFS are checked out as pointer files. */
+  setUp: boolean;
+  /** The patterns stored in Git LFS; empty when the repository doesn't use it. */
+  patterns: LfsPattern[];
+}
+
+/** A file locked through Git LFS, so that nobody else pushes changes to it. */
+export interface LfsLock {
+  id: string;
+  /** Relative to the repository root. */
+  path: string;
+  /** Who locked it, as the LFS server names them. */
+  owner: string | null;
+  lockedAt: string;
+  /** Locked by the user; others' locks can only be removed by force. */
+  ours: boolean;
 }
 
 /** What the two sides of a conflict did to the file; "us" is the side of `ConflictSide` "ours". */
@@ -357,7 +391,7 @@ export interface Divergence {
   behind: number;
 }
 
-/** A progress line of a running fetch, pull, push, rebase or merge. */
+/** A progress line of a running fetch, pull, push, rebase, merge or checkout, including Git LFS transfers. */
 export interface GitProgress {
   root: string;
   text: string;
@@ -563,6 +597,22 @@ export const api = {
   /** Makes `branch` track a remote branch such as "origin/main", or nothing when `upstream` is null. */
   setUpstream: (repo: string, branch: string, upstream: string | null) =>
     invoke<void>("set_upstream", { repo, branch, upstream }),
+  /** Whether the repository uses Git LFS, its tracked patterns, and whether Git LFS is installed and set up. */
+  lfsInfo: (repo: string) => invoke<LfsInfo>("get_lfs_info", { repo }),
+  /** Stores files matching `pattern` in Git LFS (`git lfs track`), in the root .gitattributes. */
+  lfsTrack: (repo: string, pattern: string, lockable: boolean) => invoke<void>("lfs_track", { repo, pattern, lockable }),
+  /** Stops storing files matching `pattern` in Git LFS, removing it from `source`, the .gitattributes listing it. */
+  lfsUntrack: (repo: string, pattern: string, source: string) => invoke<void>("lfs_untrack", { repo, pattern, source }),
+  /**
+   * Sets Git LFS up for the user (`git lfs install`) and replaces pointer files by the files, downloading
+   * them. Progress arrives as `git-progress` events.
+   */
+  lfsSetUp: (repo: string) => invoke<void>("lfs_set_up", { repo }),
+  /** The files locked on the LFS server; asks it, without prompting for credentials. */
+  lfsLocks: (repo: string) => invoke<LfsLock[]>("get_lfs_locks", { repo }),
+  lfsLock: (repo: string, path: string) => invoke<LfsLock>("lfs_lock", { repo, path }),
+  /** Someone else's lock, or one of a changed file, is only removed with `force`. */
+  lfsUnlock: (repo: string, path: string, force: boolean) => invoke<void>("lfs_unlock", { repo, path, force }),
   /** Aborts the merge, squash merge, rebase, cherry-pick or revert in progress. */
   abortOperation: (repo: string) => invoke<void>("abort_operation", { repo }),
   /** Continues the operation in progress once its conflicts are resolved; a merge is committed. */

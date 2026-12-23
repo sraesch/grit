@@ -1,6 +1,7 @@
 mod conflict;
 mod git;
 mod graph;
+mod lfs;
 #[cfg(target_os = "macos")]
 mod menu;
 mod patch;
@@ -18,6 +19,7 @@ use git::{
     PickOptions, PickResult, PullOptions, PullResult, PushOptions, PushResult, RebaseOptions, RebaseResult, RepoInfo,
     ResetMode, ResetPreview, Stash, StashApplyResult, StashOptions, Status,
 };
+use lfs::{LfsInfo, LfsLock};
 use settings::{CUSTOM_MERGE_TOOL, Settings, SettingsStore};
 use watcher::WatchState;
 
@@ -229,27 +231,83 @@ async fn remove_remote(repo: String, name: String) -> GitResult<()> {
     blocking(move || git::remove_remote(&PathBuf::from(repo), &name)).await
 }
 
+/// Switching branches reports progress as `git-progress` events, e.g. files Git LFS downloads.
 #[tauri::command]
-async fn checkout_branch(repo: String, branch: String) -> GitResult<()> {
-    blocking(move || git::checkout(&PathBuf::from(repo), &branch)).await
+async fn checkout_branch(app: AppHandle, repo: String, branch: String) -> GitResult<()> {
+    blocking(move || git::checkout(&PathBuf::from(&repo), &branch, &mut progress_emitter(app, repo.clone()))).await
 }
 
 #[tauri::command]
-async fn checkout_remote_branch(repo: String, branch: String) -> GitResult<()> {
-    blocking(move || git::checkout_remote(&PathBuf::from(repo), &branch)).await
+async fn checkout_remote_branch(app: AppHandle, repo: String, branch: String) -> GitResult<()> {
+    blocking(move || git::checkout_remote(&PathBuf::from(&repo), &branch, &mut progress_emitter(app, repo.clone())))
+        .await
 }
 
 #[tauri::command]
-async fn checkout_commit(repo: String, sha: String) -> GitResult<()> {
-    blocking(move || git::checkout_commit(&PathBuf::from(repo), &sha)).await
+async fn checkout_commit(app: AppHandle, repo: String, sha: String) -> GitResult<()> {
+    blocking(move || git::checkout_commit(&PathBuf::from(&repo), &sha, &mut progress_emitter(app, repo.clone()))).await
 }
 
 #[tauri::command]
-async fn create_branch(repo: String, name: String, start: Option<String>, checkout: Option<bool>) -> GitResult<()> {
-    blocking(move || git::create_branch(&PathBuf::from(repo), &name, start.as_deref(), checkout.unwrap_or(true))).await
+async fn create_branch(
+    app: AppHandle,
+    repo: String,
+    name: String,
+    start: Option<String>,
+    checkout: Option<bool>,
+) -> GitResult<()> {
+    blocking(move || {
+        let mut progress = progress_emitter(app, repo.clone());
+        git::create_branch(
+            &PathBuf::from(&repo),
+            &name,
+            start.as_deref(),
+            checkout.unwrap_or(true),
+            &mut progress,
+        )
+    })
+    .await
 }
 
-/// A progress line of a running fetch, pull, push, rebase or merge, e.g. "Receiving objects:  45% (450/1000)".
+/// Whether the repository uses Git LFS, the patterns it stores there, and whether Git LFS is
+/// installed and set up.
+#[tauri::command]
+async fn get_lfs_info(repo: String) -> GitResult<LfsInfo> {
+    blocking(move || lfs::info(&PathBuf::from(repo))).await
+}
+
+#[tauri::command]
+async fn lfs_track(repo: String, pattern: String, lockable: bool) -> GitResult<()> {
+    blocking(move || lfs::track(&PathBuf::from(repo), &pattern, lockable)).await
+}
+
+#[tauri::command]
+async fn lfs_untrack(repo: String, pattern: String, source: String) -> GitResult<()> {
+    blocking(move || lfs::untrack(&PathBuf::from(repo), &pattern, &source)).await
+}
+
+/// Runs `git lfs install` and gets the files stored in Git LFS; progress arrives as `git-progress`.
+#[tauri::command]
+async fn lfs_set_up(app: AppHandle, repo: String) -> GitResult<()> {
+    blocking(move || lfs::set_up_lfs(&PathBuf::from(&repo), &mut progress_emitter(app, repo.clone()))).await
+}
+
+#[tauri::command]
+async fn get_lfs_locks(repo: String) -> GitResult<Vec<LfsLock>> {
+    blocking(move || lfs::locks(&PathBuf::from(repo))).await
+}
+
+#[tauri::command]
+async fn lfs_lock(repo: String, path: String) -> GitResult<LfsLock> {
+    blocking(move || lfs::lock(&PathBuf::from(repo), &path)).await
+}
+
+#[tauri::command]
+async fn lfs_unlock(repo: String, path: String, force: bool) -> GitResult<()> {
+    blocking(move || lfs::unlock(&PathBuf::from(repo), &path, force)).await
+}
+
+/// A progress line of a running fetch, pull, push, rebase, merge or checkout, e.g. "Receiving objects:  45% (450/1000)".
 #[derive(Serialize, Clone)]
 struct GitProgress {
     /// The repository root, as passed to the command, so only its tab shows the progress.
@@ -592,6 +650,13 @@ pub fn run() {
             checkout_remote_branch,
             checkout_commit,
             create_branch,
+            get_lfs_info,
+            lfs_track,
+            lfs_untrack,
+            lfs_set_up,
+            get_lfs_locks,
+            lfs_lock,
+            lfs_unlock,
             delete_branch,
             delete_remote_branch,
             get_stashes,

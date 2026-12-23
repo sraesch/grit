@@ -1,11 +1,13 @@
 import { Fragment, MouseEvent, ReactNode, useCallback, useState } from "react";
-import { Branch, Branches, Remote, Stash } from "../api";
+import { Branch, Branches, LfsInfo, LfsLock, LfsPattern, Remote, Stash } from "../api";
 import { SwitchTarget, targetForRemote } from "../branches";
 import { BranchTreeNode, buildBranchTree } from "../branchTree";
+import { lfsInstalled, lockOwner, lockTitle, patternLabel } from "../lfs";
 import { groupRemoteBranches } from "../remote";
 import { formatTrack, fullDate, relativeTime } from "../util";
 import { ContextMenu, MenuEntry, MenuItem, SEPARATOR } from "./ContextMenu";
 import { Chevron } from "./Chevron";
+import { LockMark } from "./FileList";
 import { FolderIcon } from "./FolderIcon";
 
 export type View = "changes" | "history" | "stash";
@@ -53,6 +55,26 @@ interface SidebarProps {
   onDeleteTag: (tag: Branch) => void;
   /** Asks to delete a tag on a remote; the owner confirms and asks which remote. */
   onDeleteRemoteTag: (tag: Branch) => void;
+  /** Git LFS in this repository; the Git LFS group shows when it stores files there or has locks. */
+  lfs?: LfsInfo | null;
+  /** The locked files, null until they were loaded. */
+  locks?: LfsLock[] | null;
+  /** Why the locks couldn't be loaded, e.g. the server doesn't support them. */
+  locksError?: string | null;
+  locksLoading?: boolean;
+  lfsHandlers?: LfsHandlers;
+}
+
+/** What the Git LFS group can ask for; the owner runs it. */
+export interface LfsHandlers {
+  /** Asks for a pattern to store in Git LFS. */
+  onTrack: () => void;
+  onUntrack: (pattern: LfsPattern) => void;
+  /** Asks which file to lock. */
+  onLockFile: () => void;
+  /** Unlocks the user's own lock, or asks before removing someone else's. */
+  onUnlock: (lock: LfsLock) => void;
+  onRefreshLocks: () => void;
 }
 
 /** Checking out a tag: its commit, without a branch. */
@@ -227,6 +249,146 @@ function RemotesGroup({ branches, onActivate, onAdd, onBranchMenu, onGroupMenu, 
   );
 }
 
+interface LfsGroupProps {
+  lfs: LfsInfo | null;
+  locks: LfsLock[] | null;
+  locksError: string | null;
+  locksLoading: boolean;
+  handlers: LfsHandlers;
+  onCopy: (text: string) => void;
+}
+
+/** The patterns stored in Git LFS and the locked files; right-click them to untrack or unlock. */
+function LfsGroup({ lfs, locks, locksError, locksLoading, handlers, onCopy }: LfsGroupProps) {
+  const [open, setOpen] = useState(true);
+  const [collapsed, toggle] = useCollapsed();
+  const [menu, setMenu] = useState<{ items: MenuEntry[]; label: string; x: number; y: number } | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  const installed = lfsInstalled(lfs);
+  const notInstalled = "Git LFS isn't installed";
+  const patterns = lfs?.patterns ?? [];
+  const lockList = locks ?? [];
+
+  const openMenu = (e: MouseEvent, label: string, items: MenuEntry[]) => {
+    e.preventDefault();
+    setMenu({ items, label, x: e.clientX, y: e.clientY });
+  };
+  const groupItems = (): MenuEntry[] => [
+    { label: "Track Pattern…", disabled: !installed, title: installed ? undefined : notInstalled, onSelect: handlers.onTrack },
+    { label: "Lock File…", disabled: !installed, title: installed ? undefined : notInstalled, onSelect: handlers.onLockFile },
+    { label: "Refresh Locks", disabled: !installed || locksLoading, onSelect: handlers.onRefreshLocks },
+  ];
+  const patternItems = (p: LfsPattern): MenuEntry[] => [
+    {
+      label: "Stop Storing in Git LFS",
+      disabled: !installed,
+      title: installed ? `Remove it from ${p.source}` : notInstalled,
+      onSelect: () => handlers.onUntrack(p),
+    },
+    { label: "Copy Pattern", onSelect: () => onCopy(p.pattern) },
+  ];
+  const lockItems = (lock: LfsLock): MenuEntry[] => [
+    lock.ours
+      ? { label: "Unlock", onSelect: () => handlers.onUnlock(lock) }
+      : { label: "Force Unlock…", danger: true, title: lockTitle(lock), onSelect: () => handlers.onUnlock(lock) },
+    { label: "Copy Path", onSelect: () => onCopy(lock.path) },
+  ];
+
+  return (
+    <div className="branch-group">
+      <div className="group-header" onContextMenu={(e) => openMenu(e, "Git LFS", groupItems())}>
+        <button className="group-title" aria-expanded={open} onClick={() => setOpen(!open)}>
+          <Chevron open={open} />
+          Git LFS
+        </button>
+        <button
+          className="group-add"
+          aria-label="Track Pattern…"
+          title={installed ? "Store files matching a pattern in Git LFS" : notInstalled}
+          disabled={!installed}
+          onClick={handlers.onTrack}
+        >
+          +
+        </button>
+      </div>
+      {open && (
+        <ul>
+          <li className="remote-group">
+            <button
+              className="remote-row"
+              aria-expanded={!collapsed.has("patterns")}
+              title="Files matching these patterns are stored in Git LFS"
+              onClick={() => toggle("patterns")}
+              onContextMenu={(e) => openMenu(e, "Git LFS", groupItems())}
+            >
+              <Chevron open={!collapsed.has("patterns")} />
+              <span className="branch-name">Tracked patterns</span>
+              <span className="folder-count">{patterns.length}</span>
+            </button>
+            {!collapsed.has("patterns") && (
+              <ul aria-label="Patterns stored in Git LFS">
+                {patterns.length === 0 && <li className="empty-remote">No patterns</li>}
+                {patterns.map((p) => (
+                  <li
+                    key={`${p.source}\0${p.pattern}`}
+                    className="lfs-pattern"
+                    title={`${p.pattern} in ${p.source}${p.lockable ? "\nLockable: lock files before editing them" : ""}`}
+                    onContextMenu={(e) => openMenu(e, `Pattern ${p.pattern}`, patternItems(p))}
+                  >
+                    <span className="branch-name mono">{patternLabel(p)}</span>
+                    {p.lockable && <span className="lfs-lockable">lockable</span>}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </li>
+          <li className="remote-group">
+            <button
+              className="remote-row"
+              aria-expanded={!collapsed.has("locks")}
+              title="Files locked through Git LFS"
+              onClick={() => toggle("locks")}
+              onContextMenu={(e) => openMenu(e, "Git LFS", groupItems())}
+            >
+              <Chevron open={!collapsed.has("locks")} />
+              <span className="branch-name">Locked files</span>
+              {locksLoading ? (
+                <span className="spinner lfs-spinner" role="img" aria-label="Loading locks" />
+              ) : (
+                <span className="folder-count">{locks ? lockList.length : "–"}</span>
+              )}
+            </button>
+            {!collapsed.has("locks") && (
+              <ul aria-label="Files locked through Git LFS">
+                {locksError ? (
+                  <li className="empty-remote" title={locksError}>
+                    Locks unavailable
+                  </li>
+                ) : (
+                  locks && lockList.length === 0 && <li className="empty-remote">No locked files</li>
+                )}
+                {lockList.map((lock) => (
+                  <li
+                    key={lock.id}
+                    className="lfs-lock"
+                    title={`${lock.path}\n${lockTitle(lock)}${lock.lockedAt ? ` on ${new Date(lock.lockedAt).toLocaleString()}` : ""}`}
+                    onContextMenu={(e) => openMenu(e, `Lock ${lock.path}`, lockItems(lock))}
+                  >
+                    <LockMark lock={lock} />
+                    <span className="branch-name">{lock.path}</span>
+                    <span className="stash-time">{lockOwner(lock)}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </li>
+        </ul>
+      )}
+      {menu && <ContextMenu x={menu.x} y={menu.y} label={menu.label} items={menu.items} onClose={closeMenu} />}
+    </div>
+  );
+}
+
 interface StashGroupProps {
   stashes: Stash[];
   selected: string | null;
@@ -350,6 +512,11 @@ export function Sidebar({
   onClearUpstream,
   onDeleteTag,
   onDeleteRemoteTag,
+  lfs = null,
+  locks = null,
+  locksError = null,
+  locksLoading = false,
+  lfsHandlers,
 }: SidebarProps) {
   const [remoteBranchMenu, setRemoteBranchMenu] = useState<{ branch: Branch; x: number; y: number } | null>(null);
   const closeRemoteBranchMenu = useCallback(() => setRemoteBranchMenu(null), []);
@@ -469,6 +636,16 @@ export function Sidebar({
               setTagMenu({ tag, x: e.clientX, y: e.clientY });
             }}
           />
+          {lfsHandlers && ((lfs?.patterns.length ?? 0) > 0 || (locks?.length ?? 0) > 0) && (
+            <LfsGroup
+              lfs={lfs}
+              locks={locks}
+              locksError={locksError}
+              locksLoading={locksLoading}
+              handlers={lfsHandlers}
+              onCopy={onCopyName}
+            />
+          )}
           {stashes && stashes.length > 0 && (
             <StashGroup
               stashes={stashes}
