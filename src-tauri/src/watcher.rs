@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
+use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
@@ -60,10 +60,19 @@ pub fn watch(app: AppHandle, root: &str, git_dir: &str) -> Result<Debouncer<Reco
     let git_dir_for_cb = git_dir.clone();
 
     let mut debouncer = new_debouncer(Duration::from_millis(300), move |res: DebounceEventResult| {
-        let Ok(events) = res else { return };
         let mut changes = Changes::default();
-        for event in events {
-            classify(&event.path, &git_dir_for_cb, &mut changes);
+        match res {
+            Ok(DebouncedEventBatch::Events(events)) => {
+                for event in events {
+                    classify(&event.path, &git_dir_for_cb, &mut changes);
+                }
+            }
+            Err(_) => return,
+            // Events may have been missed (e.g. the OS queue overflowed): refresh everything.
+            Ok(_) => {
+                changes.worktree = true;
+                changes.refs = true;
+            }
         }
         if changes.worktree || changes.refs {
             let _ = app.emit(
