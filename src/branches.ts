@@ -87,6 +87,26 @@ export function switchOptions(branches: Branches, filter: string): SwitchOption[
   return [...local, ...remote, ...create];
 }
 
+/** What the branch bar says while switching, e.g. "Switching to main…". */
+export function switchLabel(target: SwitchTarget): string {
+  switch (target.kind) {
+    case "local":
+      return `Switching to ${target.name}…`;
+    case "remote":
+      return `Checking out ${target.name} as ${target.localName}…`;
+    case "create":
+      return `Creating ${target.name}…`;
+    case "commit": {
+      const name = target.name.startsWith("refs/tags/")
+        ? `tag ${target.name.slice("refs/tags/".length)}`
+        : /^[0-9a-f]{40}$/.test(target.name)
+          ? target.name.slice(0, 7)
+          : target.name;
+      return `Checking out ${name}…`;
+    }
+  }
+}
+
 export function switchTo(repo: string, target: SwitchTarget): Promise<void> {
   switch (target.kind) {
     case "local":

@@ -1,4 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -9,6 +10,9 @@ import {
   FetchOptions,
   FileChange,
   GitProgress,
+  LfsInfo,
+  LfsLock,
+  LfsPattern,
   LogEntry,
   MergeOptions,
   PickOptions,
@@ -23,9 +27,10 @@ import {
   StashOptions,
   Status,
 } from "../api";
-import { switchTo, SwitchTarget, targetForCommit } from "../branches";
+import { switchLabel, switchTo, SwitchTarget, targetForCommit } from "../branches";
 import { CommitAction, commitMenu, PickKind, pickSummary } from "../commit";
 import { conflictSides, mergeToolSummary } from "../conflict";
+import { lfsInstalled, lfsState, lockMap, lockOwner } from "../lfs";
 import { mergeSummary, mergeTargets } from "../merge";
 import { hasRebaseTargets, rebaseSummary, rebaseTargets } from "../rebase";
 import {
@@ -44,7 +49,7 @@ import { stashApplySummary, stashName } from "../stash";
 import { relativeTime } from "../util";
 import { CreateBranchDialog, RenameBranchDialog, UpstreamDialog } from "./BranchDialogs";
 import { BranchSwitcher } from "./BranchSwitcher";
-import { ChangesView } from "./ChangesView";
+import { ChangesView, LfsActions } from "./ChangesView";
 import { MergeToolDialog } from "./ConflictDialogs";
 import { PickDialog } from "./CommitOpDialog";
 import { ResetDialog } from "./ResetDialog";
@@ -53,11 +58,13 @@ import { ContextMenu, MenuEntry, SEPARATOR } from "./ContextMenu";
 import { DeleteBranchDialog, DeleteRemoteBranchDialog } from "./DeleteBranchDialog";
 import { AddRemoteDialog, EditRemoteDialog, RemoveRemoteDialog } from "./RemoteManageDialogs";
 import { HistoryView } from "./HistoryView";
+import { LfsBanner } from "./LfsBanner";
+import { ForceUnlockDialog, TrackDialog } from "./LfsDialogs";
 import { MergeDialog } from "./MergeDialog";
 import { OperationBanner } from "./OperationBanner";
 import { RebaseDialog } from "./RebaseDialog";
 import { FetchDialog, PullDialog, PushDialog } from "./RemoteDialogs";
-import { Sidebar, View } from "./Sidebar";
+import { LfsHandlers, Sidebar, View } from "./Sidebar";
 import { Split } from "./Split";
 import { DropStashDialog, StashDialog } from "./StashDialog";
 import { StashView } from "./StashView";
@@ -124,6 +131,8 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
   const [dropping, setDropping] = useState<Stash | null>(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [switching, setSwitching] = useState(false);
+  // What the branch bar says while switching, e.g. "Switching to main…", with git's progress.
+  const [switchingLabel, setSwitchingLabel] = useState<string | null>(null);
   const [dialog, setDialog] = useState<"fetch" | "pull" | "push" | "merge" | "rebase" | "stash" | null>(null);
   // The local branch whose deletion is being confirmed.
   const [deleting, setDeleting] = useState<{ branch: Branch; unmerged: boolean; withRemote: boolean } | null>(null);
@@ -160,12 +169,24 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
   const [operationBusy, setOperationBusy] = useState(false);
   // The explanation of how to set up a merge tool, shown when one is asked for and none is configured.
   const [mergeToolSetup, setMergeToolSetup] = useState(false);
+  // Git LFS: whether the repository uses it and Git LFS can handle it, and the locked files.
+  const [lfs, setLfs] = useState<LfsInfo | null>(null);
+  const [locks, setLocks] = useState<LfsLock[] | null>(null);
+  const [locksError, setLocksError] = useState<string | null>(null);
+  const [locksLoading, setLocksLoading] = useState(false);
+  const [lfsBannerDismissed, setLfsBannerDismissed] = useState(false);
+  // Choosing a pattern to store in Git LFS, for a file or any.
+  const [tracking, setTracking] = useState<{ path: string | null } | null>(null);
+  // Someone else's lock whose removal is being confirmed.
+  const [forceUnlocking, setForceUnlocking] = useState<LfsLock | null>(null);
   const branchButtonRef = useRef<HTMLButtonElement>(null);
   // Read from timers and event handlers, which would otherwise see stale state.
   const remoteOpRef = useRef<RemoteOp | null>(null);
+  const switchingRef = useRef(false);
+  const locksLoadingRef = useRef(false);
   const lastAutoFetch = useRef<number | null>(null);
-  const latest = useRef({ status, branches });
-  latest.current = { status, branches };
+  const latest = useRef({ status, branches, lfs });
+  latest.current = { status, branches, lfs };
   // Ignore results that arrive after the tab was closed.
   const mounted = useRef(true);
   useEffect(() => {
@@ -197,17 +218,82 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
     }
   }, [root, onError]);
 
+  // Optional: without it, nothing about Git LFS is shown, so failures aren't reported.
+  const refreshLfs = useCallback(async () => {
+    try {
+      const info = await api.lfsInfo(root);
+      if (mounted.current) setLfs(info);
+    } catch {
+      if (mounted.current) setLfs(null);
+    }
+  }, [root]);
+
   const refreshAll = useCallback(() => {
     refreshStatus();
     refreshHistory();
   }, [refreshStatus, refreshHistory]);
 
+  // Git LFS is asked again after what can change the .gitattributes files or its setup: opening the
+  // repository, Refresh, switching branches and the operations that run alone (pull, merge, rebase,
+  // setting Git LFS up). Changes to .gitattributes files in the working tree count too.
+  const refreshAllAndLfs = useCallback(() => {
+    refreshAll();
+    refreshLfs();
+  }, [refreshAll, refreshLfs]);
+  const attributesKey = status
+    ? [...status.staged, ...status.unstaged, ...status.conflicted]
+        .filter((f) => f.path === ".gitattributes" || f.path.endsWith("/.gitattributes"))
+        .map((f) => `${f.status}:${f.path}`)
+        .sort()
+        .join("\n")
+    : null;
+  useEffect(() => {
+    if (attributesKey !== null) refreshLfs();
+  }, [attributesKey, refreshLfs]);
+
+  // Asks the LFS server which files are locked, when the repository uses Git LFS and has a remote.
+  // Failures are shown quietly in the sidebar: many servers don't support locking.
+  const refreshLocks = useCallback(async () => {
+    const { lfs: info, branches: br } = latest.current;
+    if (!lfsInstalled(info) || !info?.patterns.length || !br?.remotes.length) {
+      setLocks(null);
+      setLocksError(null);
+      return;
+    }
+    if (locksLoadingRef.current) return;
+    locksLoadingRef.current = true;
+    setLocksLoading(true);
+    try {
+      const l = await api.lfsLocks(root);
+      if (!mounted.current) return;
+      setLocks(l);
+      setLocksError(null);
+    } catch (e) {
+      if (mounted.current) setLocksError(errorMessage(e));
+    } finally {
+      locksLoadingRef.current = false;
+      if (mounted.current) setLocksLoading(false);
+    }
+  }, [root]);
+
+  // Locks are loaded once Git LFS and the remotes are known, and whenever that changes.
+  const locksAvailable =
+    lfsInstalled(lfs) && (lfs?.patterns.length ?? 0) > 0 && (branches?.remotes.length ?? 0) > 0;
+  useEffect(() => {
+    if (locksAvailable) refreshLocks();
+    else {
+      setLocks(null);
+      setLocksError(null);
+    }
+  }, [locksAvailable, refreshLocks]);
+  const lockByPath = useMemo(() => lockMap(locks), [locks]);
+
   // Who the two sides of the conflicts are, named after the branches the operation in progress involves.
   const sides = useMemo(() => conflictSides(status, branches), [status, branches]);
 
   useEffect(() => {
-    refreshAll();
-  }, [refreshAll]);
+    refreshAllAndLfs();
+  }, [refreshAllAndLfs]);
 
   // Every tab listens, but only for its own repository, so background tabs stay current.
   useEffect(() => {
@@ -224,7 +310,8 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
   // Progress of this tab's fetch, pull, rebase or merge ("Receiving objects: 45% (450/1000)", "Rebasing (2/5)").
   useEffect(() => {
     const unlisten = listen<GitProgress>("git-progress", ({ payload }) => {
-      if (payload.root === root && remoteOpRef.current && !remoteOpRef.current.background) setProgress(payload.text);
+      if (payload.root !== root) return;
+      if ((remoteOpRef.current && !remoteOpRef.current.background) || switchingRef.current) setProgress(payload.text);
     });
     return () => {
       unlisten.then((fn) => fn());
@@ -257,11 +344,12 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
         if (mounted.current) {
           setRemoteOp(null);
           setProgress(null);
-          refreshAll();
+          if (op.background) refreshAll();
+          else refreshAllAndLfs();
         }
       }
     },
-    [refreshAll],
+    [refreshAll, refreshAllAndLfs],
   );
 
   const fetchNow = useCallback(
@@ -271,6 +359,7 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
       try {
         const result = await runRemote({ label, background: false }, () => api.fetch(root, options));
         if (result && mounted.current) {
+          refreshLocks();
           setNotice({ kind: "info", text: fetchSummary(result, options.remote) });
           setAutoFetchError(null);
           onClearError();
@@ -279,7 +368,7 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
         if (mounted.current) onError(errorMessage(e));
       }
     },
-    [root, runRemote, onError, onClearError],
+    [root, runRemote, onError, onClearError, refreshLocks],
   );
 
   const pullNow = useCallback(
@@ -289,6 +378,7 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
       try {
         const result = await runRemote({ label: `Pulling ${source}…`, background: false }, () => api.pull(root, options));
         if (!result || !mounted.current) return;
+        refreshLocks();
         setNotice(pullSummary(result, source, branch));
         onClearError();
         // Conflicts are resolved in the changes view.
@@ -297,7 +387,7 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
         if (mounted.current) onError(errorMessage(e));
       }
     },
-    [root, runRemote, onError, onClearError],
+    [root, runRemote, onError, onClearError, refreshLocks],
   );
 
   const openPush = useCallback((preset: Partial<PushPreset> = {}) => {
@@ -317,6 +407,7 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
         const result = await runRemote({ label, background: false }, () => api.push(root, options));
         if (!result || !mounted.current) return;
         onClearError();
+        refreshLocks();
         const summary: Notice = pushSummary(result, options.branch, target);
         if (result.outcome === "rejected" || result.outcome === "stale") {
           const again = { branch: options.branch, target: { remote: options.remote, remoteBranch: options.remoteBranch } };
@@ -334,7 +425,7 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
         if (mounted.current) onError(errorMessage(e));
       }
     },
-    [root, runRemote, onError, onClearError, openPush],
+    [root, runRemote, onError, onClearError, openPush, refreshLocks],
   );
 
   const rebaseNow = useCallback(
@@ -481,6 +572,8 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
       setRenaming(null);
       setSettingUpstream(null);
       setMergeToolSetup(false);
+      setTracking(null);
+      setForceUnlocking(null);
     }
   }, [active]);
 
@@ -495,7 +588,7 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
     } finally {
       if (mounted.current) {
         setOperationBusy(false);
-        refreshAll();
+        refreshAllAndLfs();
       }
     }
   }
@@ -514,15 +607,22 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
     if (switching) return;
     setSwitcherOpen(false);
     setSwitching(true);
+    // Git LFS may download files meanwhile; its progress shows in the branch bar.
+    switchingRef.current = true;
+    setSwitchingLabel(switchLabel(target));
+    setProgress(null);
     try {
       await switchTo(root, target);
       onClearError();
     } catch (e) {
       onError(errorMessage(e));
     } finally {
+      switchingRef.current = false;
       if (mounted.current) {
         setSwitching(false);
-        refreshAll();
+        setSwitchingLabel(null);
+        setProgress(null);
+        refreshAllAndLfs();
       }
     }
   }
@@ -927,6 +1027,114 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
     refreshAll();
   }
 
+  // The dialog shows no errors itself; they are reported like other failures.
+  async function trackPattern(pattern: string, lockable: boolean) {
+    setTracking(null);
+    try {
+      await api.lfsTrack(root, pattern, lockable);
+      if (!mounted.current) return;
+      onClearError();
+      setNotice({
+        kind: "info",
+        text: `Files matching ${pattern} are stored in Git LFS from their next commit on. Commit .gitattributes with them.`,
+      });
+    } catch (e) {
+      if (mounted.current) onError(errorMessage(e));
+    } finally {
+      if (mounted.current) refreshAllAndLfs();
+    }
+  }
+
+  async function untrackPattern(p: LfsPattern) {
+    try {
+      await api.lfsUntrack(root, p.pattern, p.source);
+      if (!mounted.current) return;
+      onClearError();
+      setNotice({ kind: "info", text: `Files matching ${p.pattern} are no longer stored in Git LFS. Commit ${p.source}.` });
+    } catch (e) {
+      if (mounted.current) onError(errorMessage(e));
+    } finally {
+      if (mounted.current) refreshAllAndLfs();
+    }
+  }
+
+  /** Locking talks to the LFS server, like a push: one at a time, with a message while it runs. */
+  async function lockFile(path: string) {
+    try {
+      const lock = await runRemote({ label: `Locking ${path}…`, background: false }, () => api.lfsLock(root, path));
+      if (!lock || !mounted.current) return;
+      onClearError();
+      setLocks((prev) => [...(prev ?? []).filter((l) => l.path !== lock.path), lock].sort((a, b) => a.path.localeCompare(b.path)));
+      setNotice({ kind: "info", text: `Locked ${lock.path}. Nobody else can push changes to it until you unlock it.` });
+    } catch (e) {
+      if (mounted.current) onError(errorMessage(e));
+    }
+  }
+
+  async function unlockFile(lock: LfsLock, force: boolean) {
+    setForceUnlocking(null);
+    try {
+      const done = await runRemote({ label: `Unlocking ${lock.path}…`, background: false }, () =>
+        api.lfsUnlock(root, lock.path, force).then(() => true),
+      );
+      if (!done || !mounted.current) return;
+      onClearError();
+      setLocks((prev) => (prev ?? []).filter((l) => l.id !== lock.id));
+      setNotice({
+        kind: "info",
+        text: force && !lock.ours ? `Removed ${lockOwner(lock)}'s lock of ${lock.path}.` : `Unlocked ${lock.path}.`,
+      });
+    } catch (e) {
+      if (mounted.current) onError(errorMessage(e));
+    }
+  }
+
+  // Someone else's lock is only removed after a confirmation.
+  const unlock = (lock: LfsLock) => (lock.ours ? unlockFile(lock, false) : setForceUnlocking(lock));
+
+  /** Asks which file to lock; it must be inside the repository. */
+  async function chooseFileToLock() {
+    try {
+      const chosen = await open({ title: "Lock File", defaultPath: root, directory: false, multiple: false });
+      if (typeof chosen !== "string" || !mounted.current) return;
+      const norm = (p: string) => p.replace(/\\/g, "/");
+      const base = norm(root).replace(/\/+$/, "") + "/";
+      const path = norm(chosen);
+      if (!path.startsWith(base)) {
+        onError(`${chosen} is not inside the repository.`);
+        return;
+      }
+      lockFile(path.slice(base.length));
+    } catch (e) {
+      if (mounted.current) onError(errorMessage(e));
+    }
+  }
+
+  async function setUpLfs() {
+    try {
+      const done = await runRemote({ label: "Setting up Git LFS…", background: false }, () =>
+        api.lfsSetUp(root).then(() => true),
+      );
+      if (!done || !mounted.current) return;
+      onClearError();
+      setNotice({ kind: "info", text: "Git LFS is set up, and the files stored in it are checked out." });
+    } catch (e) {
+      if (mounted.current) onError(errorMessage(e));
+    }
+  }
+
+  const lfsActions: LfsActions | undefined = lfsInstalled(lfs)
+    ? { onTrack: (path) => setTracking({ path }), onLock: lockFile, onUnlock: unlock }
+    : undefined;
+  const lfsHandlers: LfsHandlers = {
+    onTrack: () => setTracking({ path: null }),
+    onUntrack: untrackPattern,
+    onLockFile: chooseFileToLock,
+    onUnlock: unlock,
+    onRefreshLocks: refreshLocks,
+  };
+  const shownOp = remoteOp ?? (switchingLabel ? { label: switchingLabel, background: false } : null);
+
   return (
     <div className="repo-tab" id={tabPanelId(root)} role="tabpanel" aria-label={repo.name} hidden={!active}>
       <div className="repo-bar">
@@ -958,14 +1166,14 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
             )}
           </div>
         )}
-        <RemoteStatus op={remoteOp} progress={progress} notice={notice} onDismiss={() => setNotice(null)} />
-        {!remoteOp && !notice && (
+        <RemoteStatus op={shownOp} progress={progress} notice={notice} onDismiss={() => setNotice(null)} />
+        {!shownOp && !notice && (
           <span className="repo-path mono selectable" title={root}>
             {root}
           </span>
         )}
         <div className="spacer" />
-        <button className="small" onClick={refreshAll} title="Refresh">
+        <button className="small" onClick={refreshAllAndLfs} title="Refresh">
           ⟳ Refresh
         </button>
       </div>
@@ -1033,6 +1241,29 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
           onAbort={() => runOperation(api.abortOperation)}
           onContinue={() => runOperation(api.continueOperation)}
           onSkip={() => runOperation(api.skipOperation)}
+        />
+      )}
+      {!lfsBannerDismissed && (
+        <LfsBanner
+          state={lfsState(lfs)}
+          busy={!!remoteOp}
+          onSetUp={setUpLfs}
+          onDismiss={() => setLfsBannerDismissed(true)}
+        />
+      )}
+      {tracking && (
+        <TrackDialog
+          key={tracking.path ?? ""}
+          path={tracking.path}
+          onTrack={trackPattern}
+          onClose={() => setTracking(null)}
+        />
+      )}
+      {forceUnlocking && (
+        <ForceUnlockDialog
+          lock={forceUnlocking}
+          onUnlock={(lock) => unlockFile(lock, true)}
+          onClose={() => setForceUnlocking(null)}
         />
       )}
       {mergeToolSetup && <MergeToolDialog onOpenSettings={onOpenSettings} onClose={closeMergeToolSetup} />}
@@ -1245,6 +1476,11 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
           onClearUpstream={clearUpstream}
           onDeleteTag={(tag) => setDeletingTag({ tag, onRemote: false })}
           onDeleteRemoteTag={(tag) => setDeletingTag({ tag, onRemote: true })}
+          lfs={lfs}
+          locks={locks}
+          locksError={locksError}
+          locksLoading={locksLoading}
+          lfsHandlers={lfsHandlers}
         />
         <main className="main">
           {view === "changes" ? (
@@ -1256,6 +1492,8 @@ export function RepoTab({ repo, active, actionsSlot, autoFetchMinutes, onError, 
               toolBusy={remoteOp ? "Wait until the running operation is done" : null}
               onChanged={refreshAll}
               onError={onError}
+              locks={lockByPath}
+              lfsActions={lfsActions}
             />
           ) : view === "stash" ? (
             shownStash && (
@@ -1293,7 +1531,10 @@ interface RemoteStatusProps {
   onDismiss: () => void;
 }
 
-/** The running fetch, pull, push, rebase or merge with git's progress, or the message about the last one. */
+/**
+ * The running fetch, pull, push, rebase, merge or branch switch with git's progress (Git LFS transfers
+ * included), or the message about the last one.
+ */
 function RemoteStatus({ op, progress, notice, onDismiss }: RemoteStatusProps) {
   if (op) {
     return (

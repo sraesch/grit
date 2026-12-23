@@ -6,6 +6,8 @@ type Handler = (args: Record<string, unknown>) => unknown;
 /** Commands most tests don't care about, answered as for a repository without stashes. */
 const DEFAULT_HANDLERS: Record<string, Handler> = {
   get_stashes: () => [],
+  // A repository that doesn't use Git LFS, which is installed and set up.
+  get_lfs_info: () => ({ version: "3.4.0", setUp: true, patterns: [] }),
 };
 
 /**

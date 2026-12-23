@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -38,11 +40,11 @@ fn git_command(repo: &Path) -> Command {
     cmd
 }
 
-fn run(repo: &Path, args: &[&str]) -> GitResult<String> {
+pub(crate) fn run(repo: &Path, args: &[&str]) -> GitResult<String> {
     run_with(repo, args, None, &[0])
 }
 
-fn run_with(repo: &Path, args: &[&str], stdin: Option<&str>, ok_codes: &[i32]) -> GitResult<String> {
+pub(crate) fn run_with(repo: &Path, args: &[&str], stdin: Option<&str>, ok_codes: &[i32]) -> GitResult<String> {
     exec(repo, args, stdin.map(str::as_bytes), ok_codes).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
@@ -59,16 +61,21 @@ fn exec(repo: &Path, args: &[&str], stdin: Option<&[u8]>, ok_codes: &[i32]) -> G
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
 
     let mut child = cmd.spawn().map_err(|e| format!("Failed to start git: {e}"))?;
-    if let Some(input) = stdin {
-        // The handle is dropped at the end of the statement, closing stdin.
-        child
-            .stdin
-            .take()
-            .expect("stdin is piped")
-            .write_all(input)
+    // Written on a thread of its own while the output is read: git may answer while it reads (as
+    // `check-attr --stdin` does), and would block on a full stdout pipe while we block on stdin.
+    let writer = stdin.map(|input| {
+        let mut handle = child.stdin.take().expect("stdin is piped");
+        let input = input.to_vec();
+        // The handle is dropped when the thread ends, closing stdin.
+        std::thread::spawn(move || handle.write_all(&input))
+    });
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if let Some(writer) = writer {
+        writer
+            .join()
+            .map_err(|_| "Writing to git failed".to_string())?
             .map_err(|e| e.to_string())?;
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let code = out.status.code().unwrap_or(-1);
     if ok_codes.contains(&code) {
         Ok(out.stdout)
@@ -182,6 +189,9 @@ pub struct FileChange {
     /// What the two sides did to a conflicted file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conflict: Option<ConflictKind>,
+    /// Stored in Git LFS: its attributes name the `lfs` filter.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lfs: bool,
 }
 
 /// How the two sides of a conflict changed the file, from the XY code of `git status`.
@@ -235,6 +245,9 @@ pub fn status(repo: &Path) -> GitResult<Status> {
         &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"],
     )?;
     let mut st = parse_status(&out);
+    for list in [&mut st.staged, &mut st.unstaged, &mut st.conflicted] {
+        mark_lfs(repo, list, None);
+    }
     let git_dir = git_dir(repo)?;
     st.operation = operation(&git_dir);
     st.last_fetch = modified_secs(&git_dir.join("FETCH_HEAD"));
@@ -302,6 +315,7 @@ fn parse_status(out: &str) -> Status {
                         orig_path: None,
                         status: "U".into(),
                         conflict: ConflictKind::from_xy(fields[1]),
+                        lfs: false,
                     });
                 }
             }
@@ -310,6 +324,7 @@ fn parse_status(out: &str) -> Status {
                 orig_path: None,
                 status: "?".into(),
                 conflict: None,
+                lfs: false,
             }),
             _ => {}
         }
@@ -329,6 +344,7 @@ fn push_xy(st: &mut Status, xy: &[u8], path: String, orig_path: Option<String>) 
             },
             status: (x as char).to_string(),
             conflict: None,
+            lfs: false,
         });
     }
     if y != b'.' {
@@ -337,6 +353,7 @@ fn push_xy(st: &mut Status, xy: &[u8], path: String, orig_path: Option<String>) 
             orig_path: if matches!(y, b'R' | b'C') { orig_path } else { None },
             status: (y as char).to_string(),
             conflict: None,
+            lfs: false,
         });
     }
 }
@@ -522,8 +539,54 @@ pub fn commit_details(repo: &Path, sha: &str) -> GitResult<CommitDetails> {
         committer_email: f[6].to_string(),
         committer_time: f[7].parse().unwrap_or(0),
         message: f[8].trim_end().to_string(),
-        files: parse_name_status(&files_out),
+        files: {
+            let mut files = parse_name_status(&files_out);
+            mark_lfs(repo, &mut files, Some(sha));
+            files
+        },
     })
+}
+
+/// Marks the files stored in Git LFS, by the attributes of the working tree or, with `rev`, of
+/// that commit (where git supports it, else of the working tree). It needs no Git LFS, so files
+/// are marked even when it isn't installed. Failing to read the attributes marks none.
+fn mark_lfs(repo: &Path, files: &mut [FileChange], rev: Option<&str>) {
+    if files.is_empty() {
+        return;
+    }
+    let mut input = String::new();
+    for f in files.iter() {
+        input.push_str(&f.path);
+        input.push('\0');
+    }
+    let source = rev
+        .filter(|_| git_version(repo).is_some_and(|v| v >= (2, 40)))
+        .map(|rev| format!("--source={rev}"));
+    let mut args = vec!["check-attr", "-z", "--stdin"];
+    if let Some(source) = &source {
+        args.push(source);
+    }
+    args.push("filter");
+    let Ok(out) = run_with(repo, &args, Some(&input), &[0]) else {
+        return;
+    };
+    let lfs = lfs_paths(&out);
+    for f in files.iter_mut() {
+        f.lfs = lfs.contains(f.path.as_str());
+    }
+}
+
+/// The paths whose `filter` attribute is `lfs`, from `git check-attr -z filter` output:
+/// `path\0filter\0value\0` for each path.
+fn lfs_paths(out: &str) -> HashSet<&str> {
+    let tokens: Vec<&str> = out.split('\0').collect();
+    tokens
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|[_, attr, value]| *attr == "filter" && *value == "lfs")
+        .map(|[path, _, _]| *path)
+        .collect()
 }
 
 /// Parses `--name-status -z` output: `M\0path\0`, `R100\0old\0new\0`.
@@ -541,6 +604,7 @@ fn parse_name_status(out: &str) -> Vec<FileChange> {
                 orig_path: Some(old.into()),
                 status: status.to_string(),
                 conflict: None,
+                lfs: false,
             });
         } else if let Some(path) = tokens.next() {
             files.push(FileChange {
@@ -548,6 +612,7 @@ fn parse_name_status(out: &str) -> Vec<FileChange> {
                 orig_path: None,
                 status: status.to_string(),
                 conflict: None,
+                lfs: false,
             });
         }
     }
@@ -1629,37 +1694,63 @@ fn branch_arg(name: &str) -> GitResult<&str> {
 }
 
 /// Switches to an existing local branch. Uncommitted changes are carried over; git refuses
-/// (and reports the files) when they would be overwritten.
-pub fn checkout(repo: &Path, branch: &str) -> GitResult<()> {
-    run(repo, &["switch", branch_arg(branch)?]).map(drop)
+/// (and reports the files) when they would be overwritten. Progress, such as files that Git LFS
+/// downloads, goes to `on_progress`.
+pub fn checkout(repo: &Path, branch: &str, on_progress: &mut dyn FnMut(&str)) -> GitResult<()> {
+    switch(repo, &["switch", "--progress", branch_arg(branch)?], on_progress)
 }
 
 /// Creates a local branch that tracks `remote_branch` (e.g. "origin/feature" → "feature")
 /// and switches to it.
-pub fn checkout_remote(repo: &Path, remote_branch: &str) -> GitResult<()> {
-    run(repo, &["switch", "--track", branch_arg(remote_branch)?]).map(drop)
+pub fn checkout_remote(repo: &Path, remote_branch: &str, on_progress: &mut dyn FnMut(&str)) -> GitResult<()> {
+    switch(
+        repo,
+        &["switch", "--progress", "--track", branch_arg(remote_branch)?],
+        on_progress,
+    )
 }
 
 /// Checks out a commit without a branch (detached HEAD). Like switching branches, uncommitted
 /// changes are carried over and git refuses when they would be overwritten.
-pub fn checkout_commit(repo: &Path, sha: &str) -> GitResult<()> {
+pub fn checkout_commit(repo: &Path, sha: &str, on_progress: &mut dyn FnMut(&str)) -> GitResult<()> {
     let sha = plain_arg(sha, "commit")?;
-    run(repo, &["switch", "--detach", &format!("{sha}^{{commit}}")]).map(drop)
+    let target = format!("{sha}^{{commit}}");
+    switch(repo, &["switch", "--progress", "--detach", &target], on_progress)
+}
+
+/// Runs `git switch` with its progress streamed to `on_progress`.
+fn switch(repo: &Path, args: &[&str], on_progress: &mut dyn FnMut(&str)) -> GitResult<()> {
+    let out = exec_streaming(repo, args, &[], on_progress)?;
+    if out.code == 0 {
+        Ok(())
+    } else {
+        Err(error_text(&out.stderr, &format!("git {} failed", args.join(" "))))
+    }
 }
 
 /// Creates a branch at `start` (a commit, branch or tag; HEAD when None) and, with `checkout`,
 /// switches to it. Starting at a remote branch makes the new branch track it, as git does by
 /// default (`branch.autoSetupMerge`).
-pub fn create_branch(repo: &Path, name: &str, start: Option<&str>, checkout: bool) -> GitResult<()> {
+pub fn create_branch(
+    repo: &Path,
+    name: &str,
+    start: Option<&str>,
+    checkout: bool,
+    on_progress: &mut dyn FnMut(&str),
+) -> GitResult<()> {
     let mut args = if checkout {
-        vec!["switch", "-c", branch_arg(name)?]
+        vec!["switch", "--progress", "-c", branch_arg(name)?]
     } else {
         vec!["branch", branch_arg(name)?]
     };
     if let Some(start) = start {
         args.push(plain_arg(start, "start point")?);
     }
-    run(repo, &args).map(drop)
+    if checkout {
+        switch(repo, &args, on_progress)
+    } else {
+        run(repo, &args).map(drop)
+    }
 }
 
 #[derive(Serialize, Debug, PartialEq, Clone, Copy)]
@@ -2089,23 +2180,28 @@ pub fn stash_drop(repo: &Path, sha: &str) -> GitResult<()> {
 
 /// Output of a git command that talks to a remote. The exit code is returned rather than
 /// turned into an error, because a failed pull can still leave a state to report (conflicts).
-struct NetOutput {
-    code: i32,
-    stdout: String,
-    stderr: String,
+pub(crate) struct NetOutput {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 /// Runs git with `--progress` output streamed to `on_progress`, one line (or `\r`-separated
-/// update) at a time, e.g. "Receiving objects:  45% (450/1000)".
-fn exec_streaming(
+/// update) at a time, e.g. "Receiving objects:  45% (450/1000)". Files that Git LFS downloads
+/// or uploads meanwhile (checkout, pull, push) are reported too, e.g. "Downloading a.psd from
+/// Git LFS: 45% (1.2 MB of 2.6 MB)".
+pub(crate) fn exec_streaming(
     repo: &Path,
     args: &[&str],
     envs: &[(&str, &str)],
     on_progress: &mut dyn FnMut(&str),
 ) -> GitResult<NetOutput> {
+    // Git LFS only shows its progress on a terminal; elsewhere it appends it to this file.
+    let lfs_log = LfsProgressLog::new();
     let mut cmd = git_command(repo);
     cmd.args(args)
         .envs(envs.iter().copied())
+        .env("GIT_LFS_PROGRESS", &lfs_log.0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2120,26 +2216,47 @@ fn exec_streaming(
         out
     });
 
+    // git's stderr and the Git LFS log are read on threads of their own; their lines are passed
+    // to `on_progress` here, in the order they arrive.
+    let (tx, rx) = mpsc::channel::<String>();
+    let finished = Arc::new(AtomicBool::new(false));
     let mut stderr = child.stderr.take().expect("stderr is piped");
-    let mut all = Vec::new();
-    let mut line = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = match stderr.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        all.extend_from_slice(&buf[..n]);
-        for &b in &buf[..n] {
-            if b == b'\r' || b == b'\n' {
-                emit_line(&mut line, on_progress);
-            } else {
-                line.push(b);
+    let stderr_reader = {
+        let tx = tx.clone();
+        let finished = Arc::clone(&finished);
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let mut line = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = match stderr.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                all.extend_from_slice(&buf[..n]);
+                for &b in &buf[..n] {
+                    if b == b'\r' || b == b'\n' {
+                        send_line(&mut line, &tx);
+                    } else {
+                        line.push(b);
+                    }
+                }
             }
-        }
+            send_line(&mut line, &tx);
+            finished.store(true, Ordering::SeqCst);
+            all
+        })
+    };
+    let lfs_reader = {
+        let path = lfs_log.0.clone();
+        std::thread::spawn(move || follow_lfs_progress(&path, &finished, &tx))
+    };
+    for line in rx {
+        on_progress(&line);
     }
-    emit_line(&mut line, on_progress);
 
+    let all = stderr_reader.join().unwrap_or_default();
+    let _ = lfs_reader.join();
     let status = child.wait().map_err(|e| e.to_string())?;
     let stdout = stdout_reader.join().unwrap_or_default();
     Ok(NetOutput {
@@ -2149,18 +2266,107 @@ fn exec_streaming(
     })
 }
 
-fn emit_line(line: &mut Vec<u8>, on_progress: &mut dyn FnMut(&str)) {
+/// The file a command's Git LFS progress goes to (`GIT_LFS_PROGRESS`), removed when dropped.
+struct LfsProgressLog(PathBuf);
+
+impl LfsProgressLog {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self(std::env::temp_dir().join(format!("grit-lfs-progress-{}-{n}.log", std::process::id())))
+    }
+}
+
+impl Drop for LfsProgressLog {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Sends what Git LFS appends to its progress log at `path`, as readable lines, until `finished`
+/// is set and everything written so far was sent.
+fn follow_lfs_progress(path: &Path, finished: &AtomicBool, tx: &mpsc::Sender<String>) {
+    let mut offset = 0usize;
+    let mut pending = String::new();
+    loop {
+        // Read before checking `finished`, so the lines written last are never missed.
+        let done = finished.load(Ordering::SeqCst);
+        if let Ok(bytes) = std::fs::read(path)
+            && bytes.len() > offset
+        {
+            pending.push_str(&String::from_utf8_lossy(&bytes[offset..]));
+            offset = bytes.len();
+            while let Some(end) = pending.find('\n') {
+                let line: String = pending.drain(..=end).collect();
+                if let Some(text) = lfs_progress_text(line.trim()) {
+                    let _ = tx.send(text);
+                }
+            }
+        }
+        if done {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Turns a line of Git LFS's progress log into a progress message. The log has lines like
+/// "download 1/3 1048576/2097152 assets/a.psd": the direction, the file's number among those
+/// being transferred, how much of it is done and its path.
+pub(crate) fn lfs_progress_text(line: &str) -> Option<String> {
+    let mut parts = line.splitn(4, ' ');
+    let direction = parts.next()?;
+    let (current, total) = parts.next()?.split_once('/')?;
+    let (done, size) = parts.next()?.split_once('/')?;
+    let name = parts.next()?.trim();
+    let (current, total): (u64, u64) = (current.parse().ok()?, total.parse().ok()?);
+    let (done, size): (u64, u64) = (done.parse().ok()?, size.parse().ok()?);
+    let (verb, prep) = match direction {
+        "download" => ("Downloading", "from"),
+        "upload" => ("Uploading", "to"),
+        "checkout" => ("Checking out", "from"),
+        _ => return None,
+    };
+    let percent = (done * 100).checked_div(size).unwrap_or(100);
+    let count = if total > 1 {
+        format!(", file {current} of {total}")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{verb} {name} {prep} Git LFS: {percent}% ({} of {}{count})",
+        format_bytes(done),
+        format_bytes(size)
+    ))
+}
+
+/// A size in bytes as people read it, e.g. "1.2 MB".
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+fn send_line(line: &mut Vec<u8>, tx: &mpsc::Sender<String>) {
     let text = String::from_utf8_lossy(line);
     let text = text.trim();
     if !text.is_empty() {
-        on_progress(text);
+        let _ = tx.send(text.to_string());
     }
     line.clear();
 }
 
 /// Turns git's stderr into a readable error: progress updates are dropped and only the final
 /// state of each `\r`-overwritten line is kept.
-fn error_text(stderr: &str, fallback: &str) -> String {
+pub(crate) fn error_text(stderr: &str, fallback: &str) -> String {
     let lines: Vec<&str> = stderr
         .lines()
         .filter_map(|l| l.rsplit('\r').map(str::trim_end).find(|s| !s.trim().is_empty()))
@@ -2235,7 +2441,7 @@ pub fn clone_repo(
 /// Environment for network commands. Background fetches must never pop up a prompt: ssh runs
 /// in batch mode (unless the user configured their own ssh command) and Git Credential Manager
 /// stays non-interactive. Credential helpers and ssh agents still work.
-fn network_env(repo: &Path, background: bool) -> Vec<(&'static str, &'static str)> {
+pub(crate) fn network_env(repo: &Path, background: bool) -> Vec<(&'static str, &'static str)> {
     if !background {
         return Vec::new();
     }
@@ -2250,7 +2456,7 @@ fn network_env(repo: &Path, background: bool) -> Vec<(&'static str, &'static str
 }
 
 /// Rejects arguments git would parse as an option, e.g. a remote named "--upload-pack=…".
-fn plain_arg<'a>(value: &'a str, what: &str) -> GitResult<&'a str> {
+pub(crate) fn plain_arg<'a>(value: &'a str, what: &str) -> GitResult<&'a str> {
     if value.is_empty() || value.starts_with('-') {
         Err(format!("'{value}' is not a valid {what}"))
     } else {
@@ -3271,7 +3477,7 @@ pub fn skip_operation(repo: &Path) -> GitResult<()> {
     exec_with_env(repo, &[op.kind.label(), "--skip"], &[("GIT_EDITOR", "true")]).map(drop)
 }
 
-fn exec_with_env(repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> GitResult<String> {
+pub(crate) fn exec_with_env(repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> GitResult<String> {
     let out = git_command(repo)
         .args(args)
         .envs(envs.iter().copied())
@@ -3921,7 +4127,7 @@ mod tests {
         repo.git(&["switch", "-q", "-c", "other"]);
         repo.write("f.txt", "theirs\n");
         repo.commit_all("theirs");
-        checkout(&repo.dir, "main").unwrap();
+        checkout(&repo.dir, "main", &mut |_| {}).unwrap();
         repo.write("f.txt", "ours\n");
         repo.commit_all("ours");
         assert!(run(&repo.dir, &["merge", "-q", "other"]).is_err());
@@ -4710,17 +4916,17 @@ mod tests {
         repo.write("b.txt", "b\n");
         repo.commit_all("second");
 
-        checkout_commit(&repo.dir, &first).unwrap();
+        checkout_commit(&repo.dir, &first, &mut |_| {}).unwrap();
         assert_eq!(status(&repo.dir).unwrap().branch, None);
         assert_eq!(repo.head(), first);
         assert!(!repo.dir.join("b.txt").exists());
 
         // Back on the branch, everything is there again.
-        checkout(&repo.dir, "main").unwrap();
+        checkout(&repo.dir, "main", &mut |_| {}).unwrap();
         assert!(repo.dir.join("b.txt").exists());
 
-        assert!(checkout_commit(&repo.dir, "0000000000000000000000000000000000000000").is_err());
-        assert!(checkout_commit(&repo.dir, "--orphan").is_err());
+        assert!(checkout_commit(&repo.dir, "0000000000000000000000000000000000000000", &mut |_| {}).is_err());
+        assert!(checkout_commit(&repo.dir, "--orphan", &mut |_| {}).is_err());
         assert_eq!(status(&repo.dir).unwrap().branch.as_deref(), Some("main"));
     }
 
@@ -4765,7 +4971,7 @@ mod tests {
     fn surfaces_git_errors() {
         let repo = TestRepo::new("errors");
         repo.commit_all_initial();
-        assert!(checkout(&repo.dir, "does-not-exist").is_err());
+        assert!(checkout(&repo.dir, "does-not-exist", &mut |_| {}).is_err());
         let err = commit(&repo.dir, "nothing staged", false).unwrap_err();
         assert!(!err.is_empty());
         assert!(commit_details(&repo.dir, "0000000000000000000000000000000000000000").is_err());
@@ -4800,7 +5006,7 @@ mod tests {
         sh(&["switch", "-q", "-c", "feature"]);
         sh(&["mv", "a.txt", "b.txt"]);
         commit(&dir, "rename", false).unwrap();
-        checkout(&dir, "main").unwrap();
+        checkout(&dir, "main", &mut |_| {}).unwrap();
         std::fs::write(dir.join("c.txt"), "c\n").unwrap();
         stage_all(&dir).unwrap();
         commit(&dir, "add c", false).unwrap();
@@ -4868,34 +5074,34 @@ mod tests {
         clone.configure();
 
         // A remote branch becomes a local branch with the remote's name, tracking it.
-        checkout_remote(&clone.dir, "origin/feature/remote").unwrap();
+        checkout_remote(&clone.dir, "origin/feature/remote", &mut |_| {}).unwrap();
         let b = branches(&clone.dir).unwrap();
         let local = b.local.iter().find(|x| x.name == "feature/remote").unwrap();
         assert!(local.current);
         assert_eq!(local.upstream.as_deref(), Some("origin/feature/remote"));
 
-        create_branch(&clone.dir, "topic", None, true).unwrap();
+        create_branch(&clone.dir, "topic", None, true, &mut |_| {}).unwrap();
         assert_eq!(status(&clone.dir).unwrap().branch.as_deref(), Some("topic"));
         assert!(
-            create_branch(&clone.dir, "topic", None, true)
+            create_branch(&clone.dir, "topic", None, true, &mut |_| {})
                 .unwrap_err()
                 .contains("already exists")
         );
-        assert!(create_branch(&clone.dir, "bad..name", None, true).is_err());
+        assert!(create_branch(&clone.dir, "bad..name", None, true, &mut |_| {}).is_err());
 
-        checkout(&clone.dir, "main").unwrap();
+        checkout(&clone.dir, "main", &mut |_| {}).unwrap();
         assert_eq!(status(&clone.dir).unwrap().branch.as_deref(), Some("main"));
 
         // Names that look like options are refused before git sees them.
         for name in ["-f", "--orphan", ""] {
             assert!(
-                checkout(&clone.dir, name)
+                checkout(&clone.dir, name, &mut |_| {})
                     .unwrap_err()
                     .contains("not a valid branch name")
             );
-            assert!(create_branch(&clone.dir, name, None, true).is_err());
-            assert!(create_branch(&clone.dir, "ok", Some(name), false).is_err());
-            assert!(checkout_remote(&clone.dir, name).is_err());
+            assert!(create_branch(&clone.dir, name, None, true, &mut |_| {}).is_err());
+            assert!(create_branch(&clone.dir, "ok", Some(name), false, &mut |_| {}).is_err());
+            assert!(checkout_remote(&clone.dir, name, &mut |_| {}).is_err());
         }
     }
 
@@ -4907,21 +5113,21 @@ mod tests {
         let second = repo.commit_all("second");
 
         // Without checkout, the branch is created and HEAD stays where it is.
-        create_branch(&repo.dir, "old", Some(&first), false).unwrap();
+        create_branch(&repo.dir, "old", Some(&first), false, &mut |_| {}).unwrap();
         assert_eq!(repo.git(&["rev-parse", "old"]).trim(), first);
         assert_eq!(status(&repo.dir).unwrap().branch.as_deref(), Some("main"));
         assert_eq!(repo.head(), second);
 
         // With checkout, it is switched to.
-        create_branch(&repo.dir, "older", Some("old"), true).unwrap();
+        create_branch(&repo.dir, "older", Some("old"), true, &mut |_| {}).unwrap();
         assert_eq!(status(&repo.dir).unwrap().branch.as_deref(), Some("older"));
         assert_eq!(repo.head(), first);
 
         // At HEAD without a start point.
-        create_branch(&repo.dir, "here", None, false).unwrap();
+        create_branch(&repo.dir, "here", None, false, &mut |_| {}).unwrap();
         assert_eq!(repo.git(&["rev-parse", "here"]).trim(), first);
 
-        assert!(create_branch(&repo.dir, "x", Some("no-such-commit"), false).is_err());
+        assert!(create_branch(&repo.dir, "x", Some("no-such-commit"), false, &mut |_| {}).is_err());
     }
 
     #[test]
@@ -4966,10 +5172,10 @@ mod tests {
 
         let clone = TestRepo::clone_of(&origin, "delete-remote-clone");
         for name in ["merged", "unmerged", "moved", "gone"] {
-            checkout_remote(&clone.dir, &format!("origin/{name}")).unwrap();
+            checkout_remote(&clone.dir, &format!("origin/{name}"), &mut |_| {}).unwrap();
         }
         clone.git(&["branch", "--no-track", "local-only", "main"]);
-        checkout(&clone.dir, "main").unwrap();
+        checkout(&clone.dir, "main", &mut |_| {}).unwrap();
         let delete = |name: &str, force: bool| delete_branch(&clone.dir, name, force, true, &mut |_| {});
         let local = |name: &str| rev(&clone.dir, &format!("refs/heads/{name}")).is_some();
         let tracking = |name: &str| rev(&clone.dir, &format!("refs/remotes/origin/{name}")).is_some();
@@ -5014,8 +5220,8 @@ mod tests {
             origin.git(&["branch", name]);
         }
         let clone = TestRepo::clone_of(&origin, "delete-remote-only-clone");
-        checkout_remote(&clone.dir, "origin/tracked").unwrap();
-        checkout(&clone.dir, "main").unwrap();
+        checkout_remote(&clone.dir, "origin/tracked", &mut |_| {}).unwrap();
+        checkout(&clone.dir, "main", &mut |_| {}).unwrap();
         let delete = |name: &str| delete_remote_branch(&clone.dir, "origin", name, &mut |_| {});
         let tracking = |name: &str| rev(&clone.dir, &format!("refs/remotes/origin/{name}")).is_some();
         let on_origin = |name: &str| rev(&origin.dir, &format!("refs/heads/{name}")).is_some();
@@ -5170,7 +5376,7 @@ mod tests {
         repo.commit_all("change on other");
         repo.write("a.txt", "uncommitted\n");
 
-        let err = checkout(&repo.dir, "main").unwrap_err();
+        let err = checkout(&repo.dir, "main", &mut |_| {}).unwrap_err();
         assert!(err.contains("a.txt"), "{err}");
         assert_eq!(status(&repo.dir).unwrap().branch.as_deref(), Some("other"));
     }
@@ -5207,6 +5413,72 @@ mod tests {
              oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n\
              size {size}\n"
         )
+    }
+
+    #[test]
+    fn describes_git_lfs_progress() {
+        assert_eq!(
+            lfs_progress_text("download 1/1 1048576/2097152 assets/a.psd").as_deref(),
+            Some("Downloading assets/a.psd from Git LFS: 50% (1.0 MB of 2.0 MB)")
+        );
+        assert_eq!(
+            lfs_progress_text("upload 2/3 512/512 my file.bin").as_deref(),
+            Some("Uploading my file.bin to Git LFS: 100% (512 B of 512 B, file 2 of 3)")
+        );
+        assert_eq!(
+            lfs_progress_text("checkout 1/2 0/0 empty.bin").as_deref(),
+            Some("Checking out empty.bin from Git LFS: 100% (0 B of 0 B, file 1 of 2)")
+        );
+        assert_eq!(lfs_progress_text("download 1/1 x/2 a"), None);
+        assert_eq!(lfs_progress_text("delete 1/1 1/2 a"), None);
+        assert_eq!(lfs_progress_text(""), None);
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GB");
+    }
+
+    #[test]
+    fn marks_many_files_without_blocking() {
+        let repo = TestRepo::new("mark-many");
+        repo.write(".gitattributes", "*.bin filter=lfs\n");
+        repo.commit_all("attributes");
+        for i in 0..3000 {
+            repo.write(&format!("assets/some/deep/folder/file-{i:05}.bin"), "x");
+        }
+        let st = status(&repo.dir).unwrap();
+        assert_eq!(st.unstaged.len(), 3000);
+        assert!(st.unstaged.iter().all(|f| f.lfs));
+    }
+
+    #[test]
+    fn marks_files_stored_in_git_lfs() {
+        let repo = TestRepo::new("mark-lfs");
+        repo.write(".gitattributes", "*.psd filter=lfs diff=lfs merge=lfs -text\n");
+        repo.write("art/cover.psd", &lfs_pointer(9));
+        repo.write("readme.md", "hi\n");
+        let first = repo.commit_all("add files");
+        let st = status(&repo.dir).unwrap();
+        assert!(st.unstaged.is_empty());
+
+        repo.write("art/cover.psd", &lfs_pointer(10));
+        repo.write("art/new.psd", &lfs_pointer(11));
+        repo.write("readme.md", "changed\n");
+        stage(&repo.dir, &["art/cover.psd".to_string()]).unwrap();
+        let st = status(&repo.dir).unwrap();
+        let lfs = |files: &[FileChange]| {
+            let mut marked: Vec<_> = files.iter().filter(|f| f.lfs).map(|f| f.path.clone()).collect();
+            marked.sort();
+            marked
+        };
+        assert_eq!(lfs(&st.staged), ["art/cover.psd"]);
+        assert_eq!(lfs(&st.unstaged), ["art/new.psd"]);
+        assert_eq!(st.unstaged.len(), 2);
+
+        // A commit's files are marked by its own attributes, where git can read them.
+        let details = commit_details(&repo.dir, &first).unwrap();
+        assert_eq!(lfs(&details.files), ["art/cover.psd"]);
+        assert!(serde_json::to_string(&details.files).unwrap().contains(r#""lfs":true"#));
+        let readme = details.files.iter().find(|f| f.path == "readme.md").unwrap();
+        assert!(!serde_json::to_string(readme).unwrap().contains("lfs"));
     }
 
     #[test]

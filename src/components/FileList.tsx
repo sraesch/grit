@@ -1,6 +1,7 @@
 import { ReactNode, useMemo, useState } from "react";
-import { FileChange } from "../api";
+import { FileChange, LfsLock } from "../api";
 import { buildFileTree, filesIn, TreeNode } from "../fileTree";
+import { lockTitle } from "../lfs";
 import { Chevron } from "./Chevron";
 
 const INDENT = 14;
@@ -25,6 +26,28 @@ export function StatusBadge({ status, title }: { status: string; title?: string 
       title={title ?? STATUS_LABEL[status]}
     >
       {letter}
+    </span>
+  );
+}
+
+/** Marks a file stored in Git LFS. */
+export function LfsTag() {
+  return (
+    <span className="lfs-tag" title="Stored in Git LFS">
+      LFS
+    </span>
+  );
+}
+
+/** A padlock: the file is locked through Git LFS, by the user or by someone else. */
+export function LockMark({ lock }: { lock: LfsLock }) {
+  const title = lockTitle(lock);
+  return (
+    <span className={`lock-mark ${lock.ours ? "ours" : "theirs"}`} title={title} role="img" aria-label={title}>
+      <svg width="11" height="12" viewBox="0 0 11 12" aria-hidden="true">
+        <rect x="1" y="5" width="9" height="7" rx="1.5" fill="currentColor" />
+        <path d="M3 5V3.5a2.5 2.5 0 0 1 5 0V5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+      </svg>
     </span>
   );
 }
@@ -56,6 +79,8 @@ interface FileListProps {
   onContextMenu?: (target: RowTarget, x: number, y: number) => void;
   /** Tooltip of a file's status badge, instead of the status name. */
   badgeTitle?: (file: FileChange) => string | undefined;
+  /** Files locked through Git LFS, by path; they show a padlock. */
+  locks?: ReadonlyMap<string, LfsLock>;
 }
 
 export function FileList({
@@ -66,6 +91,7 @@ export function FileList({
   actions = [],
   onContextMenu,
   badgeTitle,
+  locks,
 }: FileListProps) {
   const tree = useMemo(() => buildFileTree(files), [files]);
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
@@ -126,6 +152,7 @@ export function FileList({
         if (open) addRows(node.children, depth + 1);
       } else {
         const f = node.file;
+        const lock = locks?.get(f.path);
         rows.push(
           <li
             key={f.path}
@@ -145,6 +172,8 @@ export function FileList({
             <span className="chevron-spacer" />
             <StatusBadge status={f.status} title={badgeTitle?.(f)} />
             <span className="file-name">{node.name}</span>
+            {lock && <LockMark lock={lock} />}
+            {f.lfs && <LfsTag />}
             {actions.map(({ label, danger, onFile, fileTitle }) => (
               <button
                 key={label}

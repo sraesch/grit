@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { LfsLock } from "../api";
 import { ConflictSides } from "../conflict";
 import { conflictFile, file, makeStatus, mockBackend } from "../test/tauri";
 import { ChangesView } from "./ChangesView";
@@ -762,5 +763,115 @@ describe("ChangesView", () => {
         expect.objectContaining({ path: "ready.rs", staged: true, action: "unstage" }),
       ),
     );
+  });
+
+  describe("Git LFS", () => {
+    const lock = (path: string, ours: boolean): LfsLock => ({
+      id: path,
+      path,
+      owner: ours ? "me" : "Ada",
+      lockedAt: "2024-01-01T00:00:00Z",
+      ours,
+    });
+    const lfsFile = (path: string, st = "M") => ({ ...file(path, st), lfs: true });
+    const lfsActions = () => ({ onTrack: vi.fn(), onLock: vi.fn(), onUnlock: vi.fn() });
+
+    it("marks files stored in Git LFS and locked files", () => {
+      setup({
+        status: makeStatus({ unstaged: [lfsFile("art/a.psd"), file("b.txt")], staged: [lfsFile("c.psd")] }),
+        locks: new Map([["c.psd", lock("c.psd", false)]]),
+      });
+      const row = (name: string) => screen.getByText(name).closest("li")!;
+      expect(within(row("a.psd")).getByTitle("Stored in Git LFS")).toBeInTheDocument();
+      expect(within(row("b.txt")).queryByTitle("Stored in Git LFS")).toBeNull();
+      expect(within(row("c.psd")).getByRole("img", { name: "Locked by Ada" })).toBeInTheDocument();
+    });
+
+    it("offers to store a file in Git LFS and to lock files stored there", async () => {
+      const actions = lfsActions();
+      setup({
+        status: makeStatus({ unstaged: [lfsFile("a.psd"), file("b.psd", "?"), file("gone.bin", "D")] }),
+        lfsActions: actions,
+      });
+      fireEvent.contextMenu(screen.getByText("b.psd"));
+      expect(screen.queryByRole("menuitem", { name: "Lock" })).toBeNull();
+      await userEvent.click(screen.getByRole("menuitem", { name: "Store in Git LFS…" }));
+      expect(actions.onTrack).toHaveBeenCalledWith("b.psd");
+
+      fireEvent.contextMenu(screen.getByText("a.psd"));
+      expect(screen.queryByRole("menuitem", { name: "Store in Git LFS…" })).toBeNull();
+      await userEvent.click(screen.getByRole("menuitem", { name: "Lock" }));
+      expect(actions.onLock).toHaveBeenCalledWith("a.psd");
+
+      // A deleted file can't be stored anywhere.
+      fireEvent.contextMenu(screen.getByText("gone.bin"));
+      expect(screen.queryByRole("menuitem", { name: "Store in Git LFS…" })).toBeNull();
+    });
+
+    it("unlocks the user's locks and force unlocks others'", async () => {
+      const actions = lfsActions();
+      const mine = lock("a.psd", true);
+      const theirs = lock("b.psd", false);
+      setup({
+        status: makeStatus({ unstaged: [lfsFile("a.psd")], staged: [lfsFile("b.psd")] }),
+        locks: new Map([
+          ["a.psd", mine],
+          ["b.psd", theirs],
+        ]),
+        lfsActions: actions,
+      });
+      fireEvent.contextMenu(screen.getByText("a.psd"));
+      expect(screen.queryByRole("menuitem", { name: "Lock" })).toBeNull();
+      await userEvent.click(screen.getByRole("menuitem", { name: "Unlock" }));
+      expect(actions.onUnlock).toHaveBeenCalledWith(mine);
+
+      fireEvent.contextMenu(screen.getByText("b.psd"));
+      expect(screen.getAllByRole("menuitem").map((m) => m.textContent)).toEqual(["Unstage", "Force Unlock…"]);
+      await userEvent.click(screen.getByRole("menuitem", { name: "Force Unlock…" }));
+      expect(actions.onUnlock).toHaveBeenCalledWith(theirs);
+    });
+
+    it("offers nothing about Git LFS without it", () => {
+      setup({ status: makeStatus({ unstaged: [lfsFile("a.psd"), file("b.psd")] }) });
+      fireEvent.contextMenu(screen.getByText("b.psd"));
+      expect(screen.queryByRole("menuitem", { name: "Store in Git LFS…" })).toBeNull();
+      fireEvent.contextMenu(screen.getByText("a.psd"));
+      expect(screen.queryByRole("menuitem", { name: "Lock" })).toBeNull();
+    });
+
+    it("warns before committing files someone else locked", async () => {
+      const { onChanged } = setup({
+        status: makeStatus({ staged: [lfsFile("a.psd"), lfsFile("mine.psd"), file("b.txt")] }),
+        locks: new Map([
+          ["a.psd", lock("a.psd", false)],
+          ["mine.psd", lock("mine.psd", true)],
+        ]),
+      });
+      await userEvent.type(screen.getByRole("textbox", { name: "Commit message" }), "Update art");
+      await userEvent.click(screen.getByRole("button", { name: "Commit 3 files" }));
+      const dialog = screen.getByRole("dialog", { name: "Files Locked by Others" });
+      expect(within(dialog).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["a.psd — locked by Ada"]);
+      expect(invokeMock).not.toHaveBeenCalledWith("commit", expect.anything());
+
+      // Cancelling keeps the message; confirming commits.
+      await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.getByRole("textbox", { name: "Commit message" })).toHaveValue("Update art");
+      await userEvent.click(screen.getByRole("button", { name: "Commit 3 files" }));
+      await userEvent.click(screen.getByRole("button", { name: "Commit Anyway" }));
+      expect(invokeMock).toHaveBeenCalledWith("commit", { repo: "/repo", message: "Update art", amend: false });
+      await waitFor(() => expect(onChanged).toHaveBeenCalled());
+    });
+
+    it("commits the user's own locked files without asking", async () => {
+      setup({
+        status: makeStatus({ staged: [lfsFile("mine.psd")] }),
+        locks: new Map([["mine.psd", lock("mine.psd", true)]]),
+      });
+      await userEvent.type(screen.getByRole("textbox", { name: "Commit message" }), "Update art");
+      await userEvent.click(screen.getByRole("button", { name: "Commit 1 file" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(invokeMock).toHaveBeenCalledWith("commit", { repo: "/repo", message: "Update art", amend: false });
+    });
   });
 });

@@ -881,6 +881,23 @@ button.primary.danger:hover:not(:disabled) {
   color: var(--text-muted);
   font-size: 11px;
 }
+.branch-group li.lfs-pattern,
+.branch-group li.lfs-lock {
+  align-items: center;
+  padding-left: 40px;
+}
+.lfs-spinner {
+  margin-left: auto;
+}
+.lfs-lockable {
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.lock-owner {
+  color: var(--text-muted);
+}
 .branch-group li.empty-remote {
   color: var(--text-muted);
   font-style: italic;
@@ -1035,6 +1052,29 @@ button.primary.danger:hover:not(:disabled) {
 }
 .row-action + .row-action {
   margin-left: -3px;
+}
+
+/* Files stored in Git LFS, and files locked through it. */
+.lfs-tag {
+  flex-shrink: 0;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 13px;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+}
+.lock-mark {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.lock-mark.ours {
+  color: #3fa45b;
+}
+.lock-mark.theirs {
+  color: #d9534f;
 }
 
 /* Which branches "ours" and "theirs" are, above the conflicted files. */
